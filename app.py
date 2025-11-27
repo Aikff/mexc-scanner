@@ -5,9 +5,8 @@ import pandas as pd
 import pandas_ta as ta
 from flask import Flask, render_template, jsonify
 
-# --- MÜHENDİSLİK NOTU: GLOBAL STATE YÖNETİMİ ---
-# Veritabanı kullanmadan RAM üzerinde veri tutuyoruz (In-Memory Database mantığı).
-# Bu yöntem çok hızlıdır ancak sunucu yeniden başlarsa veriler sıfırlanır.
+# --- GLOBAL BELLEK (RAM Database) ---
+# Sunucu her başladığında sıfırlanır, worker thread bunu doldurur.
 SCAN_DATA = {
     "MA120": {"1h": [], "4h": [], "12h": []},
     "EMA25": {"1h": [], "4h": [], "12h": []},
@@ -19,26 +18,23 @@ IS_SCANNING = False
 
 app = Flask(__name__)
 
-# MEXC Bağlantısı (API Key gerekmez, sadece public veri)
+# MEXC Bağlantısı (API Key gerekmez - Public Veri)
 exchange = ccxt.mexc({
     'options': {'defaultType': 'swap'}, # Futures (Vadeli) piyasa
-    'enableRateLimit': True
+    'enableRateLimit': True # Kütüphane koruması
 })
 
 def get_active_symbols():
-    """MEXC Futures'daki USDT paritelerini çeker."""
+    """MEXC Futures USDT paritelerini çeker."""
     try:
         markets = exchange.load_markets()
         return [s for s in markets if s.endswith(':USDT')]
     except Exception as e:
-        print(f"Sembol listesi alınamadı: {e}")
+        print(f"Sembol hatası: {e}")
         return []
 
 def calculate_indicators(df):
-    """
-    Teknik Analiz Motoru:
-    Verilen mum verilerine (DataFrame) indikatörleri ekler.
-    """
+    """Teknik analiz indikatörlerini hesaplar."""
     try:
         df['MA_120'] = ta.sma(df['close'], length=120)
         df['EMA_25'] = ta.ema(df['close'], length=25)
@@ -49,28 +45,33 @@ def calculate_indicators(df):
 
 def check_crossover(df, indicator_col):
     """
-    Kesişim Tespit Algoritması:
-    Canlı mum (stabil olmayan) yerine kapanmış son muma bakar.
+    GELİŞMİŞ SİNYAL MOTORU (Time Window Strategy)
+    Sadece 'o anki' muma bakmaz. Geriye dönük 5 mumu tarar.
+    Böylece tablo boş kalmaz, yakın zamandaki tüm kesişimleri yakalar.
     """
     try:
         if len(df) < 130: return None
 
-        # Index -2: Son kapanmış mum (Güvenilir Veri)
-        # Index -3: Ondan önceki mum (Trend değişimi tespiti için)
-        
-        curr_price = df['close'].iloc[-2]
-        curr_ind = df[indicator_col].iloc[-2]
-        
-        prev_price = df['close'].iloc[-3]
-        prev_ind = df[indicator_col].iloc[-3]
+        # Döngü: -2 (Son kapanmış mum) ile -7 (5 mum öncesi) arasını tarar.
+        # -1 (Canlı mum) dahil edilmez çünkü henüz kapanmamıştır, yanıltabilir.
+        for i in range(-2, -7, -1):
+            curr_price = df['close'].iloc[i]
+            curr_ind = df[indicator_col].iloc[i]
+            
+            prev_price = df['close'].iloc[i-1]
+            prev_ind = df[indicator_col].iloc[i-1]
 
-        # GOLDEN CROSS (Alttan Yukarı Kesişim)
-        if prev_price < prev_ind and curr_price > curr_ind:
-            return "LONG 🟢"
-        
-        # DEATH CROSS (Üstten Aşağı Kesişim)
-        elif prev_price > prev_ind and curr_price < curr_ind:
-            return "SHORT 🔴"
+            # Zaman damgası hesaplama
+            mum_once = abs(i) - 2 
+            zaman_etiketi = "YENİ 🔥" if mum_once == 0 else f"{mum_once} Mum Önce"
+
+            # GOLDEN CROSS (Fiyat alttan yukarı kesti)
+            if prev_price < prev_ind and curr_price > curr_ind:
+                return f"LONG 🟢 ({zaman_etiketi})"
+            
+            # DEATH CROSS (Fiyat üstten aşağı kesti)
+            elif prev_price > prev_ind and curr_price < curr_ind:
+                return f"SHORT 🔴 ({zaman_etiketi})"
         
         return None
     except:
@@ -79,18 +80,18 @@ def check_crossover(df, indicator_col):
 def background_scanner():
     """
     ARKA PLAN İŞÇİSİ (WORKER THREAD)
-    Web sitesinden bağımsız olarak sonsuz döngüde çalışır ve veriyi günceller.
+    Sonsuz döngüde piyasayı tarar ve RAM'deki SCAN_DATA'yı günceller.
     """
     global SCAN_DATA, LAST_UPDATE, IS_SCANNING
     
-    print("--- WORKER BAŞLATILDI ---")
+    print("--- WORKER BAŞLATILDI: Tarama Döngüsü Aktif ---")
     
     while True:
         try:
             IS_SCANNING = True
             symbols = get_active_symbols()
             
-            # Geçici bellek (yazma çakışmasını önlemek için)
+            # Geçici bellek (Write Buffer)
             temp_data = {
                 "MA120": {"1h": [], "4h": [], "12h": []},
                 "EMA25": {"1h": [], "4h": [], "12h": []},
@@ -98,65 +99,66 @@ def background_scanner():
             }
 
             timeframes = ['1h', '4h', '12h']
-            
-            # İlk 100 popüler coini tara (API Limitleri için sınırlandırıldı)
-            target_symbols = symbols[:150] 
-            
+            # İlk 150 coini tarıyoruz (Performans ve Rate Limit için)
+            target_symbols = symbols[:150]
+
             for idx, symbol in enumerate(target_symbols):
                 clean_symbol = symbol.split(':')[0]
                 
-                # Render loglarında ilerlemeyi görmek için
+                # Render Loglarında takibi kolaylaştırmak için
                 if idx % 10 == 0:
-                    print(f"Tarama Durumu: {idx}/{len(target_symbols)}", flush=True)
+                    print(f"Tarama İlerlemesi: {idx}/{len(target_symbols)}", flush=True)
 
                 for tf in timeframes:
                     try:
+                        # Son 150 mum yeterli
                         bars = exchange.fetch_ohlcv(symbol, timeframe=tf, limit=150)
                         if not bars: continue
 
                         df = pd.DataFrame(bars, columns=['t', 'o', 'h', 'l', 'c', 'v'])
                         df = calculate_indicators(df)
                         
-                        # Tek tek indikatör kontrolü
-                        # MA 120
+                        # --- SİNYAL KONTROLLERİ ---
+                        
+                        # 1. MA 120
                         sig_120 = check_crossover(df, 'MA_120')
                         if sig_120:
                             temp_data["MA120"][tf].append({
                                 "symbol": clean_symbol, "price": df['close'].iloc[-2], "signal": sig_120
                             })
                         
-                        # EMA 25
+                        # 2. EMA 25
                         sig_25 = check_crossover(df, 'EMA_25')
                         if sig_25:
                             temp_data["EMA25"][tf].append({
                                 "symbol": clean_symbol, "price": df['close'].iloc[-2], "signal": sig_25
                             })
 
-                        # EMA 50
+                        # 3. EMA 50
                         sig_50 = check_crossover(df, 'EMA_50')
                         if sig_50:
                             temp_data["EMA50"][tf].append({
                                 "symbol": clean_symbol, "price": df['close'].iloc[-2], "signal": sig_50
                             })
                         
-                        # API'yi boğmamak için kısa uyku
-                        time.sleep(0.15) 
+                        # Rate Limit (Sunucuyu yormamak için mikro uyku)
+                        time.sleep(0.15)
 
                     except Exception:
                         continue
             
-            # Tarama bitince Global veriyi güncelle
+            # Tarama bitince veriyi ana belleğe yaz (Commit)
             SCAN_DATA = temp_data
             LAST_UPDATE = time.strftime("%H:%M:%S")
-            print(f"--- GÜNCELLEME TAMAMLANDI: {LAST_UPDATE} ---")
+            print(f"--- TARAMA BİTTİ. SON GÜNCELLEME: {LAST_UPDATE} ---")
             IS_SCANNING = False
             
-            # Bir sonraki tarama için 5 dakika bekle
+            # Bir sonraki tur için 5 dakika bekle
             time.sleep(300)
 
         except Exception as e:
-            print(f"Ana Döngü Hatası: {e}")
-            time.sleep(60) # Hata olursa 1 dk bekle devam et
+            print(f"Worker Hatası: {e}")
+            time.sleep(60) # Hata olursa 1 dk bekle
 
 # --- FLASK ENDPOINTLERİ ---
 
@@ -172,23 +174,19 @@ def get_data():
         "is_scanning": IS_SCANNING
     })
 
-# --- THREAD BAŞLATMA MANTIĞI (PRODUCTION İÇİN KRİTİK) ---
-# Gunicorn uygulamayı import ettiğinde bu kod bloğu çalışır.
-# Thread'in daha önce başlayıp başlamadığını kontrol ederiz.
-
-def start_background_thread():
-    # Zaten çalışan 'ScannerWorker' adında bir thread var mı?
+# --- WORKER BAŞLATICI (PROD UYUMLU) ---
+def start_worker():
+    # Thread zaten çalışıyor mu kontrol et (Duplicate önleme)
     for t in threading.enumerate():
-        if t.name == "ScannerWorker":
-            return # Zaten çalışıyor, yenisini başlatma
-
-    # Yoksa başlat
-    t = threading.Thread(target=background_scanner, name="ScannerWorker", daemon=True)
+        if t.name == "MexcScannerWorker":
+            return
+    
+    t = threading.Thread(target=background_scanner, name="MexcScannerWorker", daemon=True)
     t.start()
 
-# Bu fonksiyon, dosya import edildiği an çalışır (Gunicorn çalıştırınca)
-start_background_thread()
+# Dosya yüklendiğinde (Gunicorn başlattığında) çalışır
+start_worker()
 
 if __name__ == '__main__':
-    # Local test ortamı
+    # Local test
     app.run(debug=True, port=5000, use_reloader=False)
